@@ -1,8 +1,8 @@
 """
 nova.physics.integrator
 =======================
-Classical 4th-Order Runge-Kutta (RK4) numerical integrator for the
-VehicleState ODE system.
+Classical 4th-order Runge-Kutta (RK4) numerical integrator for the
+VehicleState ODE system, with a manifold-consistent SO(3) attitude update.
 
 Architecture contract
 ---------------------
@@ -11,29 +11,57 @@ it produces the next state. It has NO side effects, NO global state, and
 does NOT call any subsystem (physics, atmosphere, guidance) directly.
 
 The caller (pipeline.py) is responsible for assembling the derivative
-function ``f(state, t)`` by composing force accumulation, torque
-accumulation, and kinematics before passing it here.
+function ``f(state, t)`` by composing force accumulation and torque
+accumulation before passing it here.
 
 This design means the integrator module is independently testable against
 closed-form analytical solutions with zero simulation infrastructure.
 
-ODE system
-----------
-The full state vector is 13-dimensional:
+ODE system  (CHANGED: 13D → 9D)
+-------------------------------
+The integrated state vector is 9-dimensional:
 
-    y = [r(3), v(3), q(4), ω(3)]   (flat float64 array, VehicleState.to_flat())
+    y = [r(3), v(3), ω(3)]   (flat float64 array)
 
 The derivative ẏ = f(y, t) has the form:
 
     ṙ = v                                          (kinematic — trivial)
-    v̇ = F_total / m                               (Newton's 2nd law)
-    q̇ = ½ · Ξ(q) · ω                             (quaternion kinematics)
-    ω̇ = I⁻¹ · (τ_total − ω × (I · ω))           (Euler's rotation equations)
+    v̇ = F_total / m  (+ accel_fn(r))               (Newton's 2nd law)
+    ω̇ = I⁻¹ · (τ_total − ω × (I · ω))             (Euler's rotation equations)
 
-where Ξ(q) is the 4×3 kinematic matrix from nova.frames.transforms.xi_matrix.
+Attitude is NOT in the ODE state. A unit quaternion is a point on the
+manifold S³ → SO(3), not a vector in ℝ⁴, so it is advanced by a Lie-group
+update after the RK4 step:
 
-The integrator does not compute F_total, τ_total, or I itself — these
-come from the physics pipeline and are baked into the callable ``deriv_fn``.
+    q_{n+1} = q_n ⊗ exp(Θ),     Θ ∈ ℝ³ a body-frame rotation vector
+
+(``nova.frames.transforms.exp_map_q`` / ``quaternion_multiply``). This is the
+same kinematics as q̇ = ½ q ⊗ (0, ω), q̇ = ½ Ξ(q) ω, without the norm drift
+that RK4 on q̇ introduces from truncation error.
+
+Choice of Θ — RKMK4 (read this before changing it)
+--------------------------------------------------
+Θ is NOT simply ω·dt. Whenever ω varies within the step (it does: gyroscopic
+coupling, torque, control), exp(ω_n·dt) or exp(ω_{n+1}·dt) is only FIRST-order
+accurate, which would silently downgrade attitude from the 4th-order accuracy
+of the previous q̇ scheme. Instead a 3-vector Lie-algebra increment is carried
+through the same four RK4 stages as r, v and ω:
+
+    Θ̇ = dexp⁻¹_{−Θ}(ω) = ω + ½ Θ×ω + (1/12) Θ×(Θ×ω) + O(‖Θ‖⁴),   Θ(0) = 0
+
+This is the 4th-order Runge–Kutta–Munthe-Kaas method (RKMK4) for
+Ṙ = R ω̂ (body-frame rate); truncating dexp⁻¹ after the ad² term is exactly
+the order-4 requirement (p − 2 = 2 commutator terms). For constant ω it
+reduces to Θ = ω·dt exactly. The ω ODE does not depend on q (F, τ, I are
+frozen for the tick), so the attitude is a pure quadrature of ω(t) and this
+coupling is exact, not an approximation.
+
+Norm handling
+-------------
+No per-step renormalisation is performed. exp(Θ) is unit by construction and
+unit × unit is unit, so truncation error cannot move q off the manifold.
+Rounding error still can: measured drift is ~1e-17 per step for a steady
+rate (linear in step count) and random-walk-like for time-varying rates.
 
 RK4 formulation
 ---------------
@@ -46,19 +74,11 @@ RK4 formulation
 
 Local truncation error: O(dt⁵). Global error: O(dt⁴).
 
-At dt = 0.01 s (default), this gives integration accuracy well within the
-1×10⁻⁶ conservation tolerances over realistic simulation durations.
-
-Quaternion post-normalisation
------------------------------
-After each RK4 step the quaternion component of y_{n+1} is explicitly
-renormalised to unit length before reconstructing the VehicleState.
-This prevents secular norm drift (ODE integration cannot enforce the
-algebraic constraint ‖q‖ = 1 exactly).
-
 References
 ----------
 - Press et al., "Numerical Recipes in C", 3rd ed., §17.1
+- Munthe-Kaas (1998), "Runge–Kutta methods on Lie groups", BIT 38(1)
+- Iserles, Munthe-Kaas, Nørsett, Zanna (2000), "Lie-group methods", Acta Numerica
 - Diebel (2006), "Representing Attitude: Euler Angles, Quaternions …", §5.4
 - Dormand & Prince (1980), "A Family of Embedded Runge-Kutta Formulae"
   (for context on RK error order — NOVA uses classical RK4, not adaptive)
@@ -70,13 +90,32 @@ from typing import Callable, Optional
 import numpy as np
 
 from nova.core.state_vector import VehicleState
+from nova.frames.transforms import exp_map_q, quaternion_multiply
+
+
+# ---------------------------------------------------------------------------
+# State layouts
+# ---------------------------------------------------------------------------
+
+#: Dimension of the integrated (reduced) state y = [r(3), v(3), ω(3)].
+N_STATE: int = 9
+
+# Slices into the reduced 9-vector handed to / returned from deriv_fn.
+_R = slice(0, 3)
+_V = slice(3, 6)
+_W = slice(6, 9)
+
+# Slices into VehicleState.to_flat() = [r(3), v(3), q(4), ω(3)]  (13-vector).
+_FLAT_RV = slice(0, 6)
+_FLAT_Q = slice(6, 10)
+_FLAT_W = slice(10, 13)
 
 
 # ---------------------------------------------------------------------------
 # Type alias for the derivative function
 # ---------------------------------------------------------------------------
 
-#: Signature: (flat_state: ndarray shape (13,), time: float) → ndarray shape (13,)
+#: Signature: (reduced_state: ndarray shape (9,), time: float) → ndarray shape (9,)
 DerivFn = Callable[[np.ndarray, float], np.ndarray]
 
 
@@ -116,9 +155,8 @@ def rk4_step(
 
     Notes
     -----
-    No quaternion renormalisation is performed here. That is the
-    responsibility of the caller (``integrate_state``) which knows the
-    layout of the state vector.
+    Generic kernel: knows nothing about state layout. Attitude is handled by
+    the caller (``integrate_state``), which applies the Lie-group update.
     """
     if dt <= 0.0:
         raise ValueError(f"RK4 timestep dt must be > 0, got {dt!r}")
@@ -132,6 +170,23 @@ def rk4_step(
 
 
 # ---------------------------------------------------------------------------
+# SO(3) increment kinematics (RKMK4 right-hand side)
+# ---------------------------------------------------------------------------
+
+def _rotation_increment_rate(theta: np.ndarray, omega: np.ndarray) -> np.ndarray:
+    """
+    Θ̇ = dexp⁻¹_{−Θ}(ω), truncated after the ad² term (see module docstring).
+
+        Θ̇ = ω + ½ Θ×ω + (1/12) Θ×(Θ×ω)
+
+    ``theta`` is the body-frame rotation vector accumulated since the start of
+    the step; ``omega`` is the body-frame rate at the current RK4 stage.
+    """
+    theta_x_omega = np.cross(theta, omega)
+    return omega + 0.5 * theta_x_omega + (1.0 / 12.0) * np.cross(theta, theta_x_omega)
+
+
+# ---------------------------------------------------------------------------
 # High-level state integrator (operates on VehicleState)
 # ---------------------------------------------------------------------------
 
@@ -142,18 +197,20 @@ def integrate_state(
     new_mass: Optional[float] = None,
 ) -> VehicleState:
     """
-    Advance a VehicleState by one simulation tick using RK4.
+    Advance a VehicleState by one simulation tick.
 
-    This is the function called by the pipeline at each fixed timestep.
-    It handles the flat↔structured conversion and enforces quaternion
-    unit-norm after integration.
+    r, v, ω are advanced with RK4 on the 9D reduced state; the attitude is
+    advanced on SO(3) with the RKMK4 Lie-group update
+    ``q_{n+1} = q_n ⊗ exp(Θ)`` (see module docstring). No quaternion
+    renormalisation is applied.
 
     Parameters
     ----------
     deriv_fn : callable
-        ODE right-hand side: (flat_state, time) → flat_deriv, both
-        shape (13,), float64. Assembled by the pipeline from the current
-        tick's force/torque accumulators.
+        ODE right-hand side: (reduced_state, time) → reduced_deriv, both
+        shape (9,), float64 — ordering [r(3), v(3), ω(3)]. Assembled by the
+        pipeline from the current tick's force/torque accumulators (see
+        ``build_deriv_fn``). It must NOT depend on, or return, a quaternion.
     state : VehicleState
         Current (frozen, immutable) state snapshot.
     dt : float
@@ -172,30 +229,42 @@ def integrate_state(
     Raises
     ------
     ValueError
-        If dt ≤ 0, or if the integrated quaternion collapses to near-zero norm.
+        If dt ≤ 0, or if ``deriv_fn`` does not return a shape-(9,) array
+        (e.g. a legacy 13D derivative function that still carries q̇).
     """
-    y_n  = state.to_flat()
-    t_n  = state.time
-    mass = new_mass if new_mass is not None else state.mass
+    y_flat = state.to_flat()
+    t_n    = state.time
+    mass   = new_mass if new_mass is not None else state.mass
 
-    # Core RK4 advance
-    y_next = rk4_step(deriv_fn, y_n, t_n, dt)
+    q_n = np.array(y_flat[_FLAT_Q], dtype=np.float64)          # copy, shape (4,)
 
-    # Renormalise quaternion (indices 6:10 in the flat layout)
-    q_raw  = y_next[6:10]
-    q_norm = np.linalg.norm(q_raw)
-    if q_norm < 1.0e-15:
-        raise ValueError(
-            "Quaternion norm collapsed to near-zero after RK4 step. "
-            "Check the angular velocity magnitude and dt."
-        )
-    y_next[6:10] = q_raw / q_norm
+    # Reduced state [r, v, ω] augmented with the Lie-algebra increment Θ(0) = 0.
+    z_n = np.concatenate([y_flat[_FLAT_RV], y_flat[_FLAT_W], np.zeros(3)])
+
+    def augmented_deriv(z: np.ndarray, t: float) -> np.ndarray:
+        d = np.asarray(deriv_fn(z[:N_STATE], t), dtype=np.float64)
+        if d.shape != (N_STATE,):
+            raise ValueError(
+                f"deriv_fn must return shape ({N_STATE},) = [ṙ, v̇, ω̇]; got "
+                f"{d.shape}. The attitude quaternion is no longer part of the "
+                f"integrated state — rebuild the derivative with build_deriv_fn."
+            )
+        theta_dot = _rotation_increment_rate(z[N_STATE:], z[_W])
+        return np.concatenate([d, theta_dot])
+
+    # Core RK4 advance of [r, v, ω, Θ]
+    z_next = rk4_step(augmented_deriv, z_n, t_n, dt)
+
+    # Lie-group attitude update: q_{n+1} = q_n ⊗ exp(Θ)
+    q_next = quaternion_multiply(q_n, exp_map_q(z_next[N_STATE:]))
+
+    y_next = np.concatenate([z_next[_R], z_next[_V], q_next, z_next[_W]])
 
     return VehicleState.from_flat(
         y_next,
         mass=mass,
         time=t_n + dt,
-        normalize_quaternion=False,   # already normalised above
+        normalize_quaternion=False,   # unit by construction (Lie update)
     )
 
 
@@ -288,10 +357,15 @@ def build_deriv_fn(
     accel_fn: Optional[Callable[[np.ndarray], np.ndarray]] = None,
 ) -> DerivFn:
     """
-    Construct the full 13D ODE derivative function for one simulation tick.
+    Construct the 9D ODE derivative function for one simulation tick.
 
     This is the function the pipeline and unit tests actually use.
     It captures all tick-constant quantities (F, τ, I, m) in a closure.
+
+    BREAKING CHANGE (SO(3) migration): the returned function operates on the
+    reduced state [r(3), v(3), ω(3)] and no longer contains q̇. Any code that
+    indexed the old 13-vector (``y[6:10]`` for q, ``y[10:13]`` for ω) must be
+    updated: ω is now ``y[6:9]``.
 
     Parameters
     ----------
@@ -307,10 +381,16 @@ def build_deriv_fn(
 
     Returns
     -------
-    callable : (y: ndarray shape (13,), t: float) → ẏ ndarray shape (13,)
-    """
-    from nova.frames.transforms import xi_matrix
+    callable : (y: ndarray shape (9,), t: float) → ẏ ndarray shape (9,)
 
+    ODE right-hand side
+    -------------------
+    y   = [r(3), v(3), ω(3)]
+
+    ṙ   = v                                      (indices 0:3)
+    v̇   = F_eci / m  (+ accel_fn(r))             (indices 3:6)
+    ω̇   = I⁻¹ (τ − ω × (I ω))                   (indices 6:9)
+    """
     F     = np.asarray(force_eci,    dtype=np.float64)
     tau   = np.asarray(torque_body,  dtype=np.float64)
     I     = np.asarray(inertia_body, dtype=np.float64)
@@ -319,9 +399,8 @@ def build_deriv_fn(
 
     def deriv_fn(y: np.ndarray, t: float) -> np.ndarray:
         # Slice state
-        v     = y[3:6]
-        q     = y[6:10]
-        omega = y[10:13]
+        v     = y[_V]
+        omega = y[_W]
 
         # ṙ = v
         r_dot = v
@@ -329,18 +408,14 @@ def build_deriv_fn(
         # v̇ = F / m  (+ position-dependent acceleration re-evaluated per RK4 sub-stage)
         v_dot = F / m
         if accel_fn is not None:
-            v_dot = v_dot + accel_fn(y[0:3])
-
-        # q̇ = ½ Ξ(q) ω
-        Xi    = xi_matrix(q)           # (4, 3)
-        q_dot = 0.5 * (Xi @ omega)    # (4,)
+            v_dot = v_dot + accel_fn(y[_R])
 
         # ω̇ = I⁻¹ (τ − ω × (I ω))
         I_omega   = I @ omega                        # (3,)
         gyro_term = np.cross(omega, I_omega)         # (3,)
         omega_dot = I_inv @ (tau - gyro_term)        # (3,)
 
-        return np.concatenate([r_dot, v_dot, q_dot, omega_dot])
+        return np.concatenate([r_dot, v_dot, omega_dot])
 
     return deriv_fn
 

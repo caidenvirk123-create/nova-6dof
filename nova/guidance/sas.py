@@ -368,7 +368,7 @@ class StabilityAugmentationSystem:
         TypeError
             If state is not a VehicleState or pilot_cmd is not a ControlInput.
         ValueError
-            If dt ≤ 0.
+            If dt ≤ 0 or any command field is non-finite.
         """
         if not isinstance(state, VehicleState):
             raise TypeError(
@@ -380,6 +380,15 @@ class StabilityAugmentationSystem:
             )
         if dt <= 0.0:
             raise ValueError(f"dt must be positive; got {dt:.6g}")
+        for field_name in (
+            "throttle", "gimbal_pitch", "gimbal_yaw",
+            "elevator", "aileron", "rudder",
+        ):
+            val = float(getattr(pilot_cmd, field_name))
+            if not math.isfinite(val):
+                raise ValueError(
+                    f"pilot_cmd.{field_name} must be finite; got {val!r}"
+                )
 
         # If SAS disabled: return pilot command unchanged
         if not self._config.enabled:
@@ -420,6 +429,8 @@ class StabilityAugmentationSystem:
         def _blend(pilot: float, correction: float) -> float:
             washout = 1.0 - abs(pilot)
             blended = pilot + correction * washout
+            if not math.isfinite(blended):
+                raise ValueError(f"blended SAS command must be finite; got {blended!r}")
             return float(max(-1.0, min(1.0, blended)))
 
         aug_elevator = _blend(pilot_cmd.elevator, pitch_corr)

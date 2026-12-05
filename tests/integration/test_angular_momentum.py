@@ -102,10 +102,13 @@ def test_angular_momentum_constancy(reference_configuration):
         f"Relative |dh|/|h| = {rel_drift:.3g}"
     )
 
-    # 2. Orthogonality Sanity: h must be definitively orthogonal to both r and v continually.
+    # 2. Orthogonality Sanity: h must be orthogonal to both r and v
     r_unit = result.new_state.position_eci / np.linalg.norm(result.new_state.position_eci)
     v_unit = result.new_state.velocity_eci / np.linalg.norm(result.new_state.velocity_eci)
     h_unit = final_h / np.linalg.norm(final_h)
+    
+    assert abs(float(np.dot(r_unit, h_unit))) < 1e-6
+    assert abs(float(np.dot(v_unit, h_unit))) < 1e-6
     
     assert abs(float(np.dot(r_unit, h_unit))) < 1e-6
     assert abs(float(np.dot(v_unit, h_unit))) < 1e-6

@@ -259,7 +259,7 @@ class VehicleController:
         Raises
         ------
         ValueError
-            If dt ≤ 0.
+            If dt ≤ 0 or any command field is non-finite.
         TypeError
             If cmd is not a ControlInput.
         """
@@ -267,6 +267,15 @@ class VehicleController:
             raise TypeError(f"cmd must be a ControlInput; got {type(cmd).__name__}")
         if dt <= 0.0:
             raise ValueError(f"dt must be positive; got {dt:.6g}")
+        for field_name in (
+            "throttle", "gimbal_pitch", "gimbal_yaw",
+            "elevator", "aileron", "rudder",
+        ):
+            val = float(getattr(cmd, field_name))
+            if not math.isfinite(val):
+                raise ValueError(
+                    f"cmd.{field_name} must be finite; got {val!r}"
+                )
 
         cfg = self._config
 

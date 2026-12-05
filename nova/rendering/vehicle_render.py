@@ -534,8 +534,8 @@ class VehicleRenderer:
         dist = cfg.camera_distance_m
         cam_pos = np.array([
             dist * math.cos(el) * math.cos(az),
+            dist * math.cos(el) * math.sin(az),
             dist * math.sin(el),
-            -dist * math.cos(el) * math.sin(az),
         ], dtype=np.float64)
         basis = _body_camera_basis(az, el)
 

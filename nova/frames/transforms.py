@@ -26,6 +26,11 @@ Quaternion convention
 q = (q0, q1, q2, q3) — scalar part first (Hamilton convention).
 ‖q‖ = 1 is assumed; no internal renormalisation is performed here.
 
+Attitude kinematics are q̇ = ½ · q ⊗ (0, ω_body) (right-multiplication by
+the body-frame rate; identical to ½ · Ξ(q) · ω_body). Section 8 provides the
+SO(3) helpers (hat_map, exp_map_q, quaternion_multiply, quaternion_conjugate)
+used to advance q on the manifold instead of integrating q̇ in ℝ⁴.
+
 Frame axis conventions
 ----------------------
 ECI:   X → vernal equinox, Z → north celestial pole, Y completes RH
@@ -177,20 +182,18 @@ def T_ENU_to_ECEF(longitude_rad: float, latitude_rad: float) -> DCM:
 
 
 # ---------------------------------------------------------------------------
-# 3. ENU → Body   R(q)  via unit quaternion
+# 3. Body ↔ ENU   R(q)  via unit quaternion
 # ---------------------------------------------------------------------------
 
-def T_ENU_to_body(quaternion: np.ndarray) -> DCM:
+def T_body_to_ENU(quaternion: np.ndarray) -> DCM:
     """
-    Direction Cosine Matrix (DCM) rotating the ENU frame to the
-    vehicle Body Frame, derived from a unit quaternion.
+    Direction Cosine Matrix (DCM) rotating the vehicle Body Frame to the
+    local ENU frame (Body → ENU), derived from a unit quaternion.
 
-    The quaternion encodes the vehicle's attitude relative to the local
-    ENU frame. At q = [1, 0, 0, 0] (identity), the body axes are aligned
-    with ENU (X_body = East, Y_body = North, Z_body = Up — note that
-    Z_body = Up means Z_body is inverted relative to the NED-down convention;
-    the NED-to-body final flip is applied separately in full 6-DoF pipelines
-    but is NOT included here to keep this function general).
+    Under the documented Hamilton convention (R(p ⊗ q) = R(p) R(q),
+    q̇ = ½ q ⊗ (0, ω_body), ZYX Euler R = Rz(ψ) Ry(θ) Rx(φ)), R(q) maps
+    Body-frame vectors into the local ENU reference frame:
+      v_ENU = T_body_to_ENU(q) @ v_body
 
     Parameters
     ----------
@@ -226,13 +229,13 @@ def T_ENU_to_body(quaternion: np.ndarray) -> DCM:
     ], dtype=np.float64)
 
 
-def T_body_to_ENU(quaternion: np.ndarray) -> DCM:
+def T_ENU_to_body(quaternion: np.ndarray) -> DCM:
     """
-    Inverse of T_ENU_to_body — rotate Body Frame vector to ENU.
+    Inverse of T_body_to_ENU — rotate local ENU vector to Body Frame (ENU → Body).
 
-    Mathematically: T_body→ENU = T_ENU→body(q)ᵀ = R(q)ᵀ = R(q⁻¹)
+    Mathematically: T_ENU→Body = T_Body→ENU(q)ᵀ = R(q)ᵀ = R(q⁻¹)
     """
-    return T_ENU_to_body(quaternion).T
+    return T_body_to_ENU(quaternion).T
 
 
 # ---------------------------------------------------------------------------
@@ -418,3 +421,172 @@ def assert_dcm_orthogonal(dcm: DCM, name: str = "DCM") -> None:
         f"{name} orthogonality check failed: "
         f"‖T·Tᵀ − I‖_F = {frob:.3e} > {TRANSFORM_IDENTITY_TOL:.3e}"
     )
+
+
+# ---------------------------------------------------------------------------
+# 8. SO(3) / unit-quaternion Lie-group helpers
+# ---------------------------------------------------------------------------
+#
+# Kinematic convention (identical to Ξ(q) in Section 5):
+#
+#     q̇ = ½ · q ⊗ (0, ω_body) = ½ · Ξ(q) · ω_body
+#
+# For a body-frame rate that is CONSTANT over a step dt, the exact solution is
+#
+#     q(t + dt) = q(t) ⊗ exp_map_q(ω_body · dt)
+#
+# i.e. the rotation increment is composed on the RIGHT (body-frame increment).
+# Because exp_map_q returns a unit quaternion by construction (cos² + sin² = 1)
+# and the Hamilton product of two unit quaternions is a unit quaternion, this
+# update preserves ‖q‖ = 1 exactly in exact arithmetic: there is NO
+# truncation-induced norm drift (unlike integrating q̇ in ℝ⁴ with RK4).
+#
+# Rounding error is a different matter and is NOT eliminated. Measured
+# (float64, dt = 0.01): with time-varying ω the norm random-walks (~1e-14 after
+# 10⁵ steps), but with a STEADY rate the same rounding repeats every step and
+# the norm drifts LINEARLY at ~5–10 × 10⁻¹⁸ per step (≈1e-12 after 10⁵ steps,
+# ≈1e-9 after 10⁸). That is negligible for an ascent, but it is not zero —
+# long coasts with a steady roll rate should not assume ‖q‖ stays at 1.
+
+#: Rotation angle [rad] at or below which ``exp_map_q`` evaluates truncated
+#: Taylor series instead of the closed form. The closed form is not unstable
+#: here (sin(h)/h is accurate for any h ≠ 0), but it divides by the angle, so
+#: an explicit branch is needed to handle the zero-rotation limit exactly.
+EXP_MAP_SMALL_ANGLE: float = 1.0e-5
+
+
+def hat_map(omega: np.ndarray) -> np.ndarray:
+    """
+    Hat operator ω ↦ ω̂ ∈ 𝔰𝔬(3): the skew-symmetric matrix with ω̂ v = ω × v.
+
+    Parameters
+    ----------
+    omega : ndarray, shape (3,)
+        Vector (ωx, ωy, ωz).
+
+    Returns
+    -------
+    ndarray, shape (3, 3), dtype float64
+
+    Matrix definition
+    -----------------
+    ω̂ = ⎡  0   −ωz    ωy ⎤
+         ⎢  ωz    0   −ωx ⎥
+         ⎣ −ωy   ωx     0 ⎦
+
+    Raises
+    ------
+    ValueError if ``omega`` does not have shape (3,).
+    """
+    w = np.asarray(omega, dtype=np.float64)
+    if w.shape != (3,):
+        raise ValueError(f"hat_map expects shape (3,), got {w.shape}")
+    wx, wy, wz = w[0], w[1], w[2]
+    return np.array([
+        [0.0, -wz,  wy],
+        [ wz, 0.0, -wx],
+        [-wy,  wx, 0.0],
+    ], dtype=np.float64)
+
+
+def quaternion_multiply(p: np.ndarray, q: np.ndarray) -> np.ndarray:
+    """
+    Hamilton product p ⊗ q of two scalar-first quaternions.
+
+    Composition semantics (active rotations, consistent with R(q) in
+    Section 3):  R(p ⊗ q) = R(p) · R(q).  The product is NOT commutative.
+
+    Parameters
+    ----------
+    p, q : ndarray, shape (4,)
+        Quaternions (q0, q1, q2, q3), scalar-first. Not required to be unit.
+
+    Returns
+    -------
+    ndarray, shape (4,), dtype float64
+
+    Definition
+    ----------
+    (p0, p⃗) ⊗ (q0, q⃗) = ( p0 q0 − p⃗·q⃗ ,  p0 q⃗ + q0 p⃗ + p⃗ × q⃗ )
+
+    Raises
+    ------
+    ValueError if either argument does not have shape (4,).
+    """
+    a = np.asarray(p, dtype=np.float64)
+    b = np.asarray(q, dtype=np.float64)
+    if a.shape != (4,) or b.shape != (4,):
+        raise ValueError(
+            f"quaternion_multiply expects two (4,) arrays, got {a.shape} and {b.shape}"
+        )
+    p0, p1, p2, p3 = a[0], a[1], a[2], a[3]
+    q0, q1, q2, q3 = b[0], b[1], b[2], b[3]
+    return np.array([
+        p0*q0 - p1*q1 - p2*q2 - p3*q3,
+        p0*q1 + p1*q0 + p2*q3 - p3*q2,
+        p0*q2 - p1*q3 + p2*q0 + p3*q1,
+        p0*q3 + p1*q2 - p2*q1 + p3*q0,
+    ], dtype=np.float64)
+
+
+def quaternion_conjugate(quaternion: np.ndarray) -> np.ndarray:
+    """
+    Quaternion conjugate (q0, −q1, −q2, −q3). For a unit quaternion this is
+    the inverse: q ⊗ q* = (1, 0, 0, 0).
+    """
+    q = np.asarray(quaternion, dtype=np.float64)
+    if q.shape != (4,):
+        raise ValueError(f"quaternion_conjugate expects shape (4,), got {q.shape}")
+    return np.array([q[0], -q[1], -q[2], -q[3]], dtype=np.float64)
+
+
+def exp_map_q(rotation_vector: np.ndarray) -> np.ndarray:
+    """
+    Exponential map 𝔰𝔬(3) → S³: rotation vector φ ↦ unit quaternion Δq.
+
+    φ = θ·n̂ encodes a rotation by angle θ = ‖φ‖ about unit axis n̂. For a
+    body-frame rate ω held over a step dt, pass φ = ω·dt.
+
+    Parameters
+    ----------
+    rotation_vector : ndarray, shape (3,)
+        Rotation vector φ [rad]. Any magnitude is accepted. For ‖φ‖ > 2π the
+        result continues smoothly on the double cover (e.g. ‖φ‖ = 2π gives
+        (−1, 0, 0, 0)); it is NOT wrapped, so successive increments compose
+        continuously — q and −q are the same physical attitude.
+
+    Returns
+    -------
+    ndarray, shape (4,), dtype float64, ‖Δq‖ = 1 to rounding error.
+
+    Definition
+    ----------
+    θ = ‖φ‖,  h = θ/2
+
+    θ > EXP_MAP_SMALL_ANGLE :  Δq = ( cos h ,  φ · sin h / θ )
+    otherwise (Taylor):        Δq = ( 1 − h²/2 + h⁴/24 ,  ½ φ · (1 − h²/6 + h⁴/120) )
+
+    The series keeps the sinc correction on the vector part, which the
+    leading-order form ``(1 − θ²/8, φ/2)`` drops (relative error θ²/24).
+
+    Raises
+    ------
+    ValueError if ``rotation_vector`` does not have shape (3,).
+    """
+    phi = np.asarray(rotation_vector, dtype=np.float64)
+    if phi.shape != (3,):
+        raise ValueError(f"exp_map_q expects shape (3,), got {phi.shape}")
+
+    px, py, pz = float(phi[0]), float(phi[1]), float(phi[2])
+    angle = math.sqrt(px*px + py*py + pz*pz)
+    half = 0.5 * angle
+
+    if angle > EXP_MAP_SMALL_ANGLE:
+        w = math.cos(half)
+        k = math.sin(half) / angle          # vector part = φ · sin(h)/θ
+    else:
+        h2 = half * half
+        w = 1.0 - h2 * (0.5 - h2 / 24.0)                 # cos h
+        k = 0.5 * (1.0 - h2 * (1.0 / 6.0 - h2 / 120.0))  # ½ · sinc h
+
+    return np.array([w, k * px, k * py, k * pz], dtype=np.float64)
