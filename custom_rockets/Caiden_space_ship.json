@@ -1,0 +1,19 @@
+{
+  "name": "Caiden space ship",
+  "dry_mass_kg": 23456.0,
+  "propellant_mass_kg": 28000.0,
+  "length_m": 23.5,
+  "diameter_m": 3.8,
+  "max_thrust_n": 7600000.0,
+  "isp_s": 312.0,
+  "isp_sl_s": 265.2,
+  "cd": 0.3,
+  "max_gimbal_deg": 5.0,
+  "visual_style": "spacex",
+  "hull_theme": "spacex",
+  "nose_part": "Crew Capsule",
+  "tank_part": "Light Sounding Tank",
+  "engine_part": "Medium Kerolox Lifter",
+  "booster_part": "None",
+  "fins_part": "Grid Fins"
+}

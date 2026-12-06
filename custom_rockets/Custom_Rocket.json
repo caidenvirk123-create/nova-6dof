@@ -1,0 +1,12 @@
+{
+  "name": "Custom Rocket",
+  "dry_mass_kg": 25000.0,
+  "propellant_mass_kg": 400000.0,
+  "length_m": 70.0,
+  "diameter_m": 5.0,
+  "max_thrust_n": 7600000.0,
+  "isp_s": 330.0,
+  "isp_sl_s": 280.5,
+  "cd": 0.3,
+  "max_gimbal_deg": 5.0
+}
