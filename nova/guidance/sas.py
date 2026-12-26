@@ -7,65 +7,31 @@ Architectural role
 ------------------
 Phase 11 — Guidance Subsystem.
 Pipeline stage: Stage 1 augmentation (pre-controller). The SAS reads the
-vehicle's angular rates (p, q, r) from the current VehicleState and
-computes rate-damping corrections that are blended with the pilot's control
-input before the combined signal reaches the Vehicle Controller (Stage 2).
+vehicle's angular rates (p, q, r) from the current VehicleState (or IMU-sensed
+rates with aeroelastic bending pickup) and computes rate-damping corrections
+that are blended with the pilot's control input before the combined signal
+reaches the Vehicle Controller (Stage 2).
 
-I/O contract
-------------
-Input  : VehicleState (omega_body = [p, q, r] [rad s⁻¹]),
-         ControlInput (pilot commands, normalised [-1, 1]),
-         SASConfig, dt [s]
-Output : ControlInput — pilot command augmented by SAS damping corrections
-
-Physical basis
---------------
-The SAS implements proportional-integral-derivative (PID) rate feedback to
-damp angular oscillations:
-
-    error(t) = ω_target − ω_measured   [rad s⁻¹]
-    P term : K_p · error(t)
-    I term : K_i · ∫ error dt          (with anti-windup clamping)
-    D term : K_d · d(error)/dt         (finite-difference approximation)
-
-    correction = -(P + I + D)           [normalised, clamped to [-1, 1]]
-
-The target angular rate for each axis is zero when the pilot is not
-commanding a rotation (rate-command zero-rate-hold). When the pilot is
-commanding, the SAS authority is blended with the pilot authority so that
-full stick deflection overrides the SAS correction.
-
-Blending rule:
-    augmented_cmd = pilot_cmd + sas_correction · (1 − |pilot_cmd|)
-
-The (1 − |pilot_cmd|) factor ensures the SAS has full authority at neutral
-stick and zero authority at full deflection, providing smooth washout.
-
-Authority limit:
-    The total augmented command is clamped to [-1, 1] after blending.
-
-Axes:
-    Roll  (p) → aileron correction
-    Pitch (q) → elevator correction
-    Yaw   (r) → rudder correction
-
-References
-----------
-- Stevens & Lewis, "Aircraft Control and Simulation", §6.3 (rate damper)
-- McLean, "Automatic Flight Control Systems", §3.2 (PID rate feedback)
-- NOVA Engineering Handoff, §12 Phase 11
+v3.0.0 Stage 3 & Stage 4 extensions:
+  - Optional 2nd-order notch filter on the pitch-rate channel (``NotchFilterConfig``)
+    with dynamic frequency retuning via ``set_notch_frequency_hz``, runtime bypass
+    via ``set_notch_enabled``, and live status via ``notch_status``.
+  - Optional TVC gimbal rate-damping routing (``SASTVCConfig``).
+  - Optional ``sensed_rates`` argument in ``step()`` for strapped-down IMU flex pickup.
 """
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Tuple
 
 import numpy as np
 
 from nova.core.pipeline import ControlInput
 from nova.core.state_vector import VehicleState
+from nova.guidance.notch_filter import NotchFilter, NotchFilterConfig, NotchFilterError
+
 
 # ---------------------------------------------------------------------------
 # SASAxisConfig — per-axis PID gains and limits
@@ -121,6 +87,41 @@ class SASAxisConfig:
 
 
 @dataclass(frozen=True)
+class SASTVCConfig:
+    """
+    Optional routing of SAS pitch/yaw corrections to engine TVC gimbal angles [rad].
+
+    Propulsion's R_y(+g) on an aft nozzle produces a negative (nose-down) pitch
+    moment and R_z(+g) a negative yaw moment, so the default signs are -1.0:
+
+        gimbal_pitch += pitch_sign * pitch_gain_rad * pitch_correction
+        gimbal_yaw   += yaw_sign   * yaw_gain_rad   * yaw_correction
+    """
+    pitch_gain_rad: float = 0.0
+    yaw_gain_rad: float = 0.0
+    pitch_sign: float = -1.0
+    yaw_sign: float = -1.0
+    max_gimbal_rad: Optional[float] = None
+
+    def __post_init__(self) -> None:
+        for attr in ("pitch_gain_rad", "yaw_gain_rad"):
+            val = float(getattr(self, attr))
+            if not (math.isfinite(val) and val >= 0.0):
+                raise ValueError(f"{attr} must be finite and >= 0; got {val!r}")
+            object.__setattr__(self, attr, val)
+        for attr in ("pitch_sign", "yaw_sign"):
+            val = float(getattr(self, attr))
+            if not math.isfinite(val) or val == 0.0:
+                raise ValueError(f"{attr} must be finite and non-zero; got {val!r}")
+            object.__setattr__(self, attr, val)
+        if self.max_gimbal_rad is not None:
+            mg = float(self.max_gimbal_rad)
+            if not (math.isfinite(mg) and mg >= 0.0):
+                raise ValueError(f"max_gimbal_rad must be finite and >= 0; got {mg!r}")
+            object.__setattr__(self, "max_gimbal_rad", mg)
+
+
+@dataclass(frozen=True)
 class SASConfig:
     """
     Full SAS configuration for all three axes.
@@ -136,12 +137,18 @@ class SASConfig:
     enabled : bool
         Global SAS enable switch. If False, SAS returns pilot command
         unchanged. Default True.
+    notch : NotchFilterConfig | None
+        Optional 2nd-order notch filter applied to the pitch-rate signal.
+    tvc : SASTVCConfig | None
+        Optional TVC gimbal rate-damping routing.
     """
 
     roll: SASAxisConfig = None    # type: ignore[assignment]
     pitch: SASAxisConfig = None   # type: ignore[assignment]
     yaw: SASAxisConfig = None     # type: ignore[assignment]
     enabled: bool = True
+    notch: Optional[NotchFilterConfig] = None
+    tvc: Optional[SASTVCConfig] = None
 
     def __post_init__(self) -> None:
         roll = self.roll if self.roll is not None else SASAxisConfig()
@@ -154,6 +161,10 @@ class SASConfig:
             raise TypeError("pitch must be a SASAxisConfig")
         if not isinstance(yaw, SASAxisConfig):
             raise TypeError("yaw must be a SASAxisConfig")
+        if self.notch is not None and not isinstance(self.notch, NotchFilterConfig):
+            raise TypeError("notch must be a NotchFilterConfig or None")
+        if self.tvc is not None and not isinstance(self.tvc, SASTVCConfig):
+            raise TypeError("tvc must be a SASTVCConfig or None")
 
         object.__setattr__(self, "roll", roll)
         object.__setattr__(self, "pitch", pitch)
@@ -181,23 +192,6 @@ class _SASAxisState:
 class SASDiagnostic:
     """
     Diagnostic record of SAS activity for one tick.
-
-    Attributes
-    ----------
-    roll_correction : float
-        SAS aileron correction applied [-1, 1].
-    pitch_correction : float
-        SAS elevator correction applied [-1, 1].
-    yaw_correction : float
-        SAS rudder correction applied [-1, 1].
-    roll_rate_error : float
-        Roll rate error p_error [rad s⁻¹] (target − measured).
-    pitch_rate_error : float
-        Pitch rate error q_error [rad s⁻¹].
-    yaw_rate_error : float
-        Yaw rate error r_error [rad s⁻¹].
-    sas_active : bool
-        True if SAS is enabled and corrections were non-zero.
     """
 
     roll_correction: float
@@ -207,12 +201,17 @@ class SASDiagnostic:
     pitch_rate_error: float
     yaw_rate_error: float
     sas_active: bool
+    sensed_pitch_rate: float = 0.0
+    notch_active: bool = False
+    notch_freq_hz: float = 0.0
 
     def __post_init__(self) -> None:
         for attr in ("roll_correction", "pitch_correction", "yaw_correction",
-                     "roll_rate_error", "pitch_rate_error", "yaw_rate_error"):
+                     "roll_rate_error", "pitch_rate_error", "yaw_rate_error",
+                     "sensed_pitch_rate", "notch_freq_hz"):
             object.__setattr__(self, attr, float(getattr(self, attr)))
         object.__setattr__(self, "sas_active", bool(self.sas_active))
+        object.__setattr__(self, "notch_active", bool(self.notch_active))
 
     def __repr__(self) -> str:
         return (
@@ -235,42 +234,17 @@ def _pid_correction(
     cfg: SASAxisConfig,
     dt: float,
 ) -> tuple[float, float]:
-    """
-    Compute a single-axis PID rate-damping correction.
-
-    Parameters
-    ----------
-    measured_rate : float
-        Current angular rate [rad s⁻¹].
-    target_rate : float
-        Desired angular rate [rad s⁻¹]. Typically 0.
-    axis_state : _SASAxisState
-        Mutable PID integrator/derivative state (modified in-place).
-    cfg : SASAxisConfig
-        PID gains and limits.
-    dt : float
-        Timestep [s]. Must be positive.
-
-    Returns
-    -------
-    correction : float
-        Raw PID output in normalised units [-max_authority, +max_authority].
-    error : float
-        Current rate error [rad s⁻¹].
-    """
+    """Compute a single-axis PID rate-damping correction."""
     error = target_rate - measured_rate
 
-    # Proportional
     p_term = cfg.kp * error
 
-    # Integral with anti-windup clamp
     axis_state.integrator += error * dt
     axis_state.integrator = float(
         max(-cfg.integrator_limit, min(cfg.integrator_limit, axis_state.integrator))
     )
     i_term = cfg.ki * axis_state.integrator
 
-    # Derivative (backward difference; skip first tick to avoid spike)
     if axis_state.initialized:
         d_error = (error - axis_state.prev_error) / dt
     else:
@@ -280,7 +254,6 @@ def _pid_correction(
     d_term = cfg.kd * d_error
     axis_state.prev_error = error
 
-    # Sum and clamp to authority limit
     raw = p_term + i_term + d_term
     clamped = float(max(-cfg.max_authority, min(cfg.max_authority, raw)))
     return clamped, error
@@ -293,15 +266,6 @@ def _pid_correction(
 class StabilityAugmentationSystem:
     """
     Proportional-integral-derivative angular-rate damper for all three axes.
-
-    Reads omega_body = [p, q, r] from the VehicleState, computes corrections
-    for roll (aileron), pitch (elevator), and yaw (rudder), then blends them
-    with the pilot's ControlInput to produce an augmented ControlInput.
-
-    Parameters
-    ----------
-    config : SASConfig | None
-        SAS configuration. Defaults to SASConfig() with default gains.
     """
 
     def __init__(self, config: Optional[SASConfig] = None) -> None:
@@ -311,14 +275,17 @@ class StabilityAugmentationSystem:
             raise TypeError("config must be a SASConfig")
         self._config = config
 
-        # Per-axis mutable PID states
         self._roll_state = _SASAxisState()
         self._pitch_state = _SASAxisState()
         self._yaw_state = _SASAxisState()
 
-    # ------------------------------------------------------------------
-    # Properties
-    # ------------------------------------------------------------------
+        self._notch: Optional[NotchFilter] = None
+        self._notch_freq_hz: Optional[float] = (
+            config.notch.freq_hz if config.notch is not None else None
+        )
+        self._notch_enabled: bool = (
+            bool(config.notch.enabled) if config.notch is not None else False
+        )
 
     @property
     def config(self) -> SASConfig:
@@ -330,9 +297,34 @@ class StabilityAugmentationSystem:
         """True when the SAS is globally enabled."""
         return self._config.enabled
 
-    # ------------------------------------------------------------------
-    # Step
-    # ------------------------------------------------------------------
+    def set_notch_frequency_hz(self, freq_hz: float) -> None:
+        """Schedule/retune the pitch-rate notch centre frequency [Hz]."""
+        f = float(freq_hz)
+        if not (math.isfinite(f) and f > 0.0):
+            raise NotchFilterError(f"freq_hz: must be finite and > 0 (got {freq_hz!r})")
+        self._notch_freq_hz = f
+        if self._notch is not None:
+            self._notch.retune(f)
+
+    def set_notch_enabled(self, enabled: bool) -> None:
+        """Enable or bypass the pitch-rate notch filter at run time."""
+        en = bool(enabled)
+        if en and self._config.notch is None:
+            raise NotchFilterError("cannot enable notch: SASConfig.notch is None")
+        self._notch_enabled = en
+
+    def notch_status(self, f_hz: float = 0.0) -> Tuple[bool, float, float]:
+        """Return (active, centre_hz, attenuation_db_at_f_hz) for telemetry / HUD."""
+        if self._config.notch is None or not self._notch_enabled:
+            return False, 0.0, 0.0
+        nf = self._notch.freq_hz if self._notch is not None else (
+            self._notch_freq_hz if self._notch_freq_hz is not None else self._config.notch.freq_hz
+        )
+        if self._notch is not None and f_hz > 0.0 and math.isfinite(f_hz):
+            att = float(self._notch.attenuation_db(2.0 * math.pi * float(f_hz)))
+        else:
+            att = 0.0
+        return True, float(nf), att
 
     def step(
         self,
@@ -340,36 +332,8 @@ class StabilityAugmentationSystem:
         pilot_cmd: ControlInput,
         dt: float,
         target_rates: Optional[np.ndarray] = None,
+        sensed_rates: Optional[np.ndarray] = None,
     ) -> tuple[ControlInput, SASDiagnostic]:
-        """
-        Compute SAS corrections and return augmented ControlInput.
-
-        Parameters
-        ----------
-        state : VehicleState
-            Current vehicle state. Uses omega_body = [p, q, r].
-        pilot_cmd : ControlInput
-            Raw pilot commands from Stage 1.
-        dt : float
-            Timestep [s]. Must be positive.
-        target_rates : ndarray, shape (3,) | None
-            Target angular rates [p_tgt, q_tgt, r_tgt] [rad s⁻¹].
-            If None, defaults to [0, 0, 0] (rate-hold at zero).
-
-        Returns
-        -------
-        augmented_cmd : ControlInput
-            Pilot command augmented with SAS corrections.
-        diagnostic : SASDiagnostic
-            Per-tick SAS activity record.
-
-        Raises
-        ------
-        TypeError
-            If state is not a VehicleState or pilot_cmd is not a ControlInput.
-        ValueError
-            If dt ≤ 0 or any command field is non-finite.
-        """
         if not isinstance(state, VehicleState):
             raise TypeError(
                 f"state must be a VehicleState; got {type(state).__name__}"
@@ -390,20 +354,45 @@ class StabilityAugmentationSystem:
                     f"pilot_cmd.{field_name} must be finite; got {val!r}"
                 )
 
-        # If SAS disabled: return pilot command unchanged
         if not self._config.enabled:
             diag = SASDiagnostic(
                 roll_correction=0.0, pitch_correction=0.0, yaw_correction=0.0,
                 roll_rate_error=0.0, pitch_rate_error=0.0, yaw_rate_error=0.0,
                 sas_active=False,
+                sensed_pitch_rate=0.0, notch_active=False, notch_freq_hz=0.0,
             )
             return pilot_cmd, diag
 
-        # Parse measured rates
-        omega = state.omega_body.astype(np.float64)
-        p_meas, q_meas, r_meas = float(omega[0]), float(omega[1]), float(omega[2])
+        if sensed_rates is None:
+            omega = state.omega_body.astype(np.float64)
+        else:
+            omega = np.asarray(sensed_rates, dtype=np.float64)
+            if omega.shape != (3,) or not np.all(np.isfinite(omega)):
+                raise ValueError(
+                    f"sensed_rates must be a finite shape-(3,) array; got {omega.shape}"
+                )
+        p_meas, q_raw, r_meas = float(omega[0]), float(omega[1]), float(omega[2])
 
-        # Target rates
+        if self._config.notch is not None and self._notch_enabled:
+            if self._notch is None or self._notch.dt != float(dt):
+                cfg_on = self._config.notch if self._config.notch.enabled else NotchFilterConfig(
+                    self._config.notch.freq_hz,
+                    self._config.notch.q_factor,
+                    self._config.notch.depth_db,
+                    enabled=True,
+                )
+                self._notch = NotchFilter(cfg_on, float(dt))
+                if (self._notch_freq_hz is not None
+                        and self._notch_freq_hz != cfg_on.freq_hz):
+                    self._notch.retune(self._notch_freq_hz)
+            q_meas = self._notch.step(q_raw)
+            notch_active = True
+            notch_freq_hz = self._notch.freq_hz
+        else:
+            q_meas = q_raw
+            notch_active = False
+            notch_freq_hz = 0.0
+
         if target_rates is None:
             p_tgt = q_tgt = r_tgt = 0.0
         else:
@@ -414,7 +403,6 @@ class StabilityAugmentationSystem:
                 )
             p_tgt, q_tgt, r_tgt = float(tgt[0]), float(tgt[1]), float(tgt[2])
 
-        # Compute PID corrections (note: negate sign — correction opposes error)
         roll_corr, roll_err = _pid_correction(
             p_meas, p_tgt, self._roll_state, self._config.roll, dt
         )
@@ -425,7 +413,6 @@ class StabilityAugmentationSystem:
             r_meas, r_tgt, self._yaw_state, self._config.yaw, dt
         )
 
-        # Blend with pilot commands using washout: α = (1 - |pilot|)
         def _blend(pilot: float, correction: float) -> float:
             washout = 1.0 - abs(pilot)
             blended = pilot + correction * washout
@@ -437,10 +424,25 @@ class StabilityAugmentationSystem:
         aug_aileron = _blend(pilot_cmd.aileron, roll_corr)
         aug_rudder = _blend(pilot_cmd.rudder, yaw_corr)
 
+        aug_gimbal_pitch = pilot_cmd.gimbal_pitch
+        aug_gimbal_yaw = pilot_cmd.gimbal_yaw
+        if self._config.tvc is not None:
+            tvc = self._config.tvc
+            aug_gimbal_pitch = float(
+                pilot_cmd.gimbal_pitch + tvc.pitch_sign * tvc.pitch_gain_rad * pitch_corr
+            )
+            aug_gimbal_yaw = float(
+                pilot_cmd.gimbal_yaw + tvc.yaw_sign * tvc.yaw_gain_rad * yaw_corr
+            )
+            if tvc.max_gimbal_rad is not None:
+                mg = tvc.max_gimbal_rad
+                aug_gimbal_pitch = float(max(-mg, min(mg, aug_gimbal_pitch)))
+                aug_gimbal_yaw = float(max(-mg, min(mg, aug_gimbal_yaw)))
+
         augmented = ControlInput(
             throttle=pilot_cmd.throttle,
-            gimbal_pitch=pilot_cmd.gimbal_pitch,
-            gimbal_yaw=pilot_cmd.gimbal_yaw,
+            gimbal_pitch=aug_gimbal_pitch,
+            gimbal_yaw=aug_gimbal_yaw,
             elevator=aug_elevator,
             aileron=aug_aileron,
             rudder=aug_rudder,
@@ -460,14 +462,19 @@ class StabilityAugmentationSystem:
             pitch_rate_error=pitch_err,
             yaw_rate_error=yaw_err,
             sas_active=any_active,
+            sensed_pitch_rate=q_raw,
+            notch_active=notch_active,
+            notch_freq_hz=notch_freq_hz,
         )
         return augmented, diag
 
     def reset(self) -> None:
-        """Reset all PID integrators and derivative states."""
+        """Reset all PID integrators, derivative states, and any notch filter."""
         self._roll_state = _SASAxisState()
         self._pitch_state = _SASAxisState()
         self._yaw_state = _SASAxisState()
+        if self._notch is not None:
+            self._notch.reset()
 
     def __repr__(self) -> str:
         return (
